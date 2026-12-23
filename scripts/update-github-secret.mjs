@@ -23,7 +23,10 @@ async function main() {
   }
 
   try {
-    await setSecretWithGh(secretName, JSON.stringify(cookies), repository, token);
+    // The readers accept both shapes, and keeping the stamp is what lets the expiry countdown
+    // survive an automatic refresh.
+    const payload = storageState._importedAt ? { cookies, _importedAt: storageState._importedAt } : cookies;
+    await setSecretWithGh(secretName, JSON.stringify(payload), repository, token);
     console.log(`Updated repository secret ${secretName}.`);
   } catch (error) {
     console.warn(`Failed to update repository secret ${secretName}.`);

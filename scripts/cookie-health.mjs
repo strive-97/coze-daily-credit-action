@@ -5,23 +5,33 @@
 // expires, the daily run stops being able to do anything, so the script reports it in advance.
 export const AUTH_COOKIE_PATTERN = /^(sessionid|sid_tt|sid_guard|sid_ucp|uid_tt|ttwid|passport_)/i;
 
+// Volcengine invalidates the login about a week after it was created, no matter that the
+// cookies advertise 30/60 days and no matter that the site is visited every day. Measured on
+// three independent logins, so the countdown uses this instead of the advertised expiry.
+export const OBSERVED_SESSION_LIFETIME_DAYS = 6;
+
 export function readSecretCookies(env = process.env) {
-  const raw = (env.COZE_STORAGE_STATE_JSON || env.COZE_COOKIES_JSON || "").trim();
-  if (!raw) return [];
-  let parsed;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return [];
-  }
+  const parsed = parseSecret(env);
   const list = Array.isArray(parsed) ? parsed : parsed?.cookies;
   return Array.isArray(list) ? list.filter((cookie) => cookie && cookie.name && cookie.value) : [];
+}
+
+function parseSecret(env) {
+  const raw = (env.COZE_STORAGE_STATE_JSON || env.COZE_COOKIES_JSON || "").trim();
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
 }
 
 export function cookieExpiryInfo(env = process.env) {
   const nowSeconds = Date.now() / 1000;
   const expiryOf = (cookie) => Number(cookie.expires ?? cookie.expirationDate);
-  const cookies = readSecretCookies(env);
+  const parsed = parseSecret(env);
+  const list = Array.isArray(parsed) ? parsed : parsed?.cookies;
+  const cookies = Array.isArray(list) ? list.filter((cookie) => cookie && cookie.name && cookie.value) : [];
   const authCookies = cookies.filter((cookie) => AUTH_COOKIE_PATTERN.test(cookie.name));
   const dated = authCookies
     .filter((cookie) => Number.isFinite(expiryOf(cookie)) && expiryOf(cookie) > 0)
@@ -30,13 +40,24 @@ export function cookieExpiryInfo(env = process.env) {
     .filter((cookie) => !(Number.isFinite(expiryOf(cookie)) && expiryOf(cookie) > 0))
     .map((cookie) => cookie.name);
   const first = dated[0] || null;
+  const lifetimeDays = Number(env.COZE_SESSION_LIFETIME_DAYS) || OBSERVED_SESSION_LIFETIME_DAYS;
+  const importedAt = Math.floor(Date.parse(parsed?._importedAt || "") / 1000);
+  const loginAge = Number.isFinite(importedAt) ? Math.max(0, Math.floor((nowSeconds - importedAt) / 86400)) : null;
+  const declaredDaysLeft = first ? Math.round((expiryOf(first) - nowSeconds) / 86400) : null;
+  const observedDaysLeft = loginAge === null ? null : lifetimeDays - loginAge;
+  const estimates = [declaredDaysLeft, observedDaysLeft].filter((value) => value !== null);
   return {
     total: cookies.length,
     authCount: authCookies.length,
     sessionOnly,
     name: first ? first.name : "",
     date: first ? new Date(expiryOf(first) * 1000).toISOString().slice(0, 10) : "",
-    daysLeft: first ? Math.round((expiryOf(first) - nowSeconds) / 86400) : null
+    daysLeft: estimates.length ? Math.min(...estimates) : null,
+    declaredDaysLeft,
+    observedDaysLeft,
+    loginAge,
+    loginDate: Number.isFinite(importedAt) ? new Date(importedAt * 1000).toISOString().slice(0, 10) : "",
+    lifetimeDays
   };
 }
 
@@ -51,7 +72,16 @@ export function cookieExpiryLine(info) {
       `由服务端决定何时作废，随时可能掉登录）`
     );
   }
-  const state = info.daysLeft <= 0 ? `已过期 ${-info.daysLeft} 天` : `还剩约 ${info.daysLeft} 天`;
+  const state = info.daysLeft <= 0 ? `已到期 ${-info.daysLeft} 天` : `还剩约 ${info.daysLeft} 天`;
+  const measuredFirst =
+    info.observedDaysLeft !== null &&
+    (info.declaredDaysLeft === null || info.observedDaysLeft <= info.declaredDaysLeft);
+  if (measuredFirst) {
+    const since = info.loginDate
+      ? `登录于 ${info.loginDate}，已用 ${info.loginAge} 天`
+      : `按实测登录态寿命 ${info.lifetimeDays} 天估算`;
+    return `Cookie：共 ${info.total} 条，${since}；火山引擎实测登录态约 ${info.lifetimeDays} 天就作废（Cookie 名义到期日 ${info.date || "未知"} 不作准），${state}`;
+  }
   return `Cookie：共 ${info.total} 条，最早过期的登录条目 ${info.name} 在 ${info.date}（${state}）`;
 }
 
@@ -61,8 +91,9 @@ export function cookieRenewalHint(error, info) {
     ? ""
     : info.daysLeft === null
       ? `（当前 Cookie 里的登录条目 ${info.sessionOnly.slice(0, 3).join("、")} 都是会话级，服务端已经把它们作废了）`
-      : `（当前 Cookie 最早到期记录：${info.name} ${info.date}，` +
-        `${info.daysLeft <= 0 ? `已过期 ${-info.daysLeft} 天` : "理论上还没到期，说明是服务端提前注销了登录态"}）`;
+      : info.observedDaysLeft !== null && info.observedDaysLeft <= 0
+        ? `（登录于 ${info.loginDate}，已用 ${info.loginAge} 天，超过实测的约 ${info.lifetimeDays} 天寿命，属正常作废）`
+        : `（Cookie 名义到期 ${info.name} ${info.date} 还没到，但火山引擎已把登录态注销，只能重新登录）`;
   return (
     "处理办法：在浏览器重新登录 https://www.coze.cn ，用 Cookie-Editor 导出 JSON，" +
     `覆盖 GitHub Secret COZE_COOKIES_JSON，再手动 Run workflow 验证一次。${detail}`

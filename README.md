@@ -84,11 +84,13 @@ Actions 里显示绿色只代表"脚本没报错"，不代表积分到账。脚�
 
 ## 登录态过期预警
 
-Coze（火山引擎）的登录 Cookie 是有寿命的，实测大约 6～7 天就会在服务端被注销，届时脚本会掉到 `signin.volcengine.com` 并报 `Login appears expired`。为了让这件事提前暴露而不是连续好几天白掉积分，脚本每次运行都会读 Secret 里的 Cookie，挑出登录相关的条目（`sessionid` / `sid_tt` / `sid_guard` / `uid_tt` / `ttwid` / `passport_*`），在日志和推送里写一行：
+Coze（火山引擎）的登录态寿命是按**登录时刻**算的，实测三次都是 6 天左右就在服务端被注销——Cookie 自己写着 30/60 天到期、每天都去访问，都不能延长它，届时脚本会掉到 `signin.volcengine.com` 并报 `Login appears expired`。为了让这件事提前暴露而不是连续好几天白掉积分，脚本每次运行都会读 Secret 里的 Cookie，按「登录时间 + 实测寿命」和「Cookie 名义到期日」里更早的那个来预警：
 
 ```
-Cookie：共 23 条，最早过期的登录条目 sessionid 在 2026-12-04（还剩约 5 天）
+Cookie：共 25 条，登录于 2026-12-23，已用 4 天；火山引擎实测登录态约 6 天就作废（Cookie 名义到期日 2027-01-22 不作准），还剩约 2 天
 ```
+
+登录时间来自 Secret 里的 `_importedAt` 字段（更新 Cookie 时写入，自动写回时会原样保留）；没有这个字段的旧 Secret 会退回按名义到期日提示。寿命天数可以用 env `COZE_SESSION_LIFETIME_DAYS` 覆盖，默认 6 天。
 
 还剩 2 天及以内时，推送标题会加上 `【登录态只剩 N 天】`；已经过期或本来就是会话级 Cookie 时，失败推送里会直接给出重新登录并更新 `COZE_COOKIES_JSON` 的操作步骤。
 

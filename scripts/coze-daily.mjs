@@ -112,6 +112,7 @@ async function main() {
     await openCreditPage(page, report);
 
     await context.storageState({ path: UPDATED_STORAGE_STATE_PATH });
+    await carryLoginStamp(UPDATED_STORAGE_STATE_PATH);
 
     const creditPageReadable = Boolean(report.creditPage?.finalUrl) &&
       !/login|passport|sso|signin/i.test(report.creditPage.finalUrl);
@@ -205,6 +206,32 @@ async function materializeStorageState() {
     origins: Array.isArray(rawCookies.origins) ? rawCookies.origins : []
   };
   await fs.writeFile(STORAGE_STATE_PATH, JSON.stringify(storageState, null, 2), "utf8");
+}
+
+// Playwright writes only cookies/origins into the refreshed storage state, so the login timestamp
+// that drives the expiry countdown has to be copied over by hand. When the current secret carries
+// no stamp the field stays absent instead of restarting the clock on every successful run.
+async function carryLoginStamp(statePath) {
+  const secret = parseSecretJson(process.env.COZE_STORAGE_STATE_JSON || process.env.COZE_COOKIES_JSON);
+  const importedAt = secret && typeof secret === "object" ? secret._importedAt : "";
+  if (!importedAt) return;
+  try {
+    const state = JSON.parse(await fs.readFile(statePath, "utf8"));
+    state._importedAt = importedAt;
+    await fs.writeFile(statePath, JSON.stringify(state, null, 2), "utf8");
+  } catch {
+    // The stamp is telemetry only; never fail a successful claim over it.
+  }
+}
+
+function parseSecretJson(raw) {
+  const text = String(raw || "").trim();
+  if (!text) return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
 }
 
 function validateStorageState(storageState) {
