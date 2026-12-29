@@ -1,11 +1,19 @@
 @echo off
-rem 一次性登录：弹出有头浏览器，手动完成 coze.cn 登录（短信/扫码），登录成功后关掉窗口即可。
-rem 登录态保存在 COZE_PROFILE_DIR 指向的本地浏览器档案里，之后每天由 run-daily.bat 复用。
+rem One-time login: opens a visible Chrome window on the TRAE lite login modal.
+rem Pick the Feishu login (doubao account) there; the login lives in COZE_PROFILE_DIR afterwards.
 setlocal
 cd /d "%~dp0.."
-if exist "%~dp0node\node.exe" set "PATH=%~dp0node;%PATH%"
+rem Node was installed per-user; Playwright drives the installed Chrome instead of downloading its own browser.
+if exist "%LOCALAPPDATA%\Programs\node\node.exe" set "PATH=%LOCALAPPDATA%\Programs\node;%PATH%"
+if not defined PLAYWRIGHT_CHANNEL set PLAYWRIGHT_CHANNEL=chrome
 if exist "%~dp0secrets.cmd" call "%~dp0secrets.cmd"
 set COZE_PROFILE_DIR=%LOCALAPPDATA%\coze-daily-profile
+set COZE_TARGET_URL=https://lite.trae.cn/sign
 set HEADLESS=false
+rem Keep the window open up to 10 minutes so the SMS / QR login can be completed by hand.
+set COZE_LOGIN_WAIT_SECONDS=600
 node scripts\coze-daily.mjs
+echo.
+echo Done. Close the browser window if it is still open.
+pause
 endlocal

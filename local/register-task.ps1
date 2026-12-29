@@ -1,6 +1,6 @@
 # Registers (or updates) a Windows scheduled task that runs the Coze daily claim at 04:20.
 # Run once from PowerShell:  powershell -ExecutionPolicy Bypass -File local\register-task.ps1
-# Requires Node.js + "npm install" + "npx playwright install chromium" in the repo root first.
+# Requires Node.js and "npm install" in the repo root; the runner uses the installed Chrome via PLAYWRIGHT_CHANNEL.
 
 $ErrorActionPreference = 'Stop'
 

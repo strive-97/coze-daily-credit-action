@@ -5,10 +5,11 @@
 // expires, the daily run stops being able to do anything, so the script reports it in advance.
 export const AUTH_COOKIE_PATTERN = /^(sessionid|sid_tt|sid_guard|sid_ucp|uid_tt|ttwid|passport_)/i;
 
-// Volcengine invalidates the login about a week after it was created, no matter that the
-// cookies advertise 30/60 days and no matter that the site is visited every day. Measured on
-// three independent logins, so the countdown uses this instead of the advertised expiry.
-export const OBSERVED_SESSION_LIFETIME_DAYS = 6;
+// The old coze.cn / Volcengine SSO login died about 6 days in on every one of three logins while
+// the cookies advertised 30/60 days. That SSO has since been retired in favour of the 豆包飞书
+// account (2026-12-02), so the 6-day figure is no longer applied by default — set
+// COZE_SESSION_LIFETIME_DAYS to bring the measured-lifetime countdown back if it proves true again.
+export const OBSERVED_SESSION_LIFETIME_DAYS = 0;
 
 export function readSecretCookies(env = process.env) {
   const parsed = parseSecret(env);
@@ -44,7 +45,7 @@ export function cookieExpiryInfo(env = process.env) {
   const importedAt = Math.floor(Date.parse(parsed?._importedAt || "") / 1000);
   const loginAge = Number.isFinite(importedAt) ? Math.max(0, Math.floor((nowSeconds - importedAt) / 86400)) : null;
   const declaredDaysLeft = first ? Math.round((expiryOf(first) - nowSeconds) / 86400) : null;
-  const observedDaysLeft = loginAge === null ? null : lifetimeDays - loginAge;
+  const observedDaysLeft = loginAge === null || !lifetimeDays ? null : lifetimeDays - loginAge;
   const estimates = [declaredDaysLeft, observedDaysLeft].filter((value) => value !== null);
   return {
     total: cookies.length,
@@ -80,7 +81,7 @@ export function cookieExpiryLine(info) {
     const since = info.loginDate
       ? `登录于 ${info.loginDate}，已用 ${info.loginAge} 天`
       : `按实测登录态寿命 ${info.lifetimeDays} 天估算`;
-    return `Cookie：共 ${info.total} 条，${since}；火山引擎实测登录态约 ${info.lifetimeDays} 天就作废（Cookie 名义到期日 ${info.date || "未知"} 不作准），${state}`;
+    return `Cookie：共 ${info.total} 条，${since}；实测登录态约 ${info.lifetimeDays} 天就作废（Cookie 名义到期日 ${info.date || "未知"} 不作准），${state}`;
   }
   return `Cookie：共 ${info.total} 条，最早过期的登录条目 ${info.name} 在 ${info.date}（${state}）`;
 }
@@ -93,9 +94,9 @@ export function cookieRenewalHint(error, info) {
       ? `（当前 Cookie 里的登录条目 ${info.sessionOnly.slice(0, 3).join("、")} 都是会话级，服务端已经把它们作废了）`
       : info.observedDaysLeft !== null && info.observedDaysLeft <= 0
         ? `（登录于 ${info.loginDate}，已用 ${info.loginAge} 天，超过实测的约 ${info.lifetimeDays} 天寿命，属正常作废）`
-        : `（Cookie 名义到期 ${info.name} ${info.date} 还没到，但火山引擎已把登录态注销，只能重新登录）`;
+        : `（Cookie 名义到期 ${info.name} ${info.date} 还没到，但服务端已把登录态注销，只能重新登录）`;
   return (
-    "处理办法：在浏览器重新登录 https://www.coze.cn ，用 Cookie-Editor 导出 JSON，" +
-    `覆盖 GitHub Secret COZE_COOKIES_JSON，再手动 Run workflow 验证一次。${detail}`
+    "处理办法：双击 local\\run-login-once.bat，在弹出的窗口里走「飞书登录 / 豆包账号登录」重新登录 " +
+    `https://lite.trae.cn ，登录态就写在 local profile 里，不需要再导出 Cookie。${detail}`
   );
 }

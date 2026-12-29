@@ -1,8 +1,8 @@
 name: Coze daily credit
 
 on:
-  schedule:
-    - cron: "30 16 * * *"
+  # 2026-12-29：GitHub Actions 退役，打卡改由本机 Windows 计划任务运行（见 local/ 和 README「本机模式」）。
+  # 这里只保留手动触发，不再定时自动运行。
   workflow_dispatch:
 
 permissions:

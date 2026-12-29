@@ -1,8 +1,8 @@
-# Coze 每日积分自动领取
+# Coze / TRAE 轻量版 每日积分自动领取
 
-这是一个完全跑在 GitHub Actions（GitHub 自动化）里的 Coze 每日积分脚本。Fork（复刻）仓库后，只需要在 GitHub 网页里填好登录 Cookie，就可以每天自动运行；不需要把项目下载到自己的电脑。
+> 2026-12-29：扣子已升级为 TRAE 轻量版（`lite.trae.cn` / `code-lite.trae.cn`），旧 `coze.cn` 登录已停用；GitHub Actions 工作流也已退役（仅保留手动触发且在 GitHub 上禁用）。当前固定用本机 Windows 计划任务 + 持久化 Chrome 档案每天 04:20 无头运行，用法见「本机模式」。下面的 GitHub 说明沿用自原模板，需要时仍可参考。
 
-脚本会每天打开 `https://www.coze.cn/home`，使用 Cookie 保持登录，并尝试点击页面上可能出现的“领取 / 签到 / 免费积分”等按钮。运行成功只写日志；运行失败时会保存截图，并可通过 pushplus（推送加）或 Bark（iOS 推送工具）通知你。
+脚本每天打开 `https://lite.trae.cn/home`（已登录会跳到 `code-lite.trae.cn/home`），登录时自动发放「每日登录」积分（60 新积分，当天 23:59 过期），随后到 `https://code-lite.trae.cn/subscription/usage` 的「获取明细」里核对今天的发放记录。运行成功只写日志并推送结果；失败时会在 `artifacts/` 留下截图和页面 HTML，并可通过 pushplus（推送加）或 Bark（iOS 推送工具）通知。
 
 ## 快速上手
 
@@ -84,28 +84,26 @@ Actions 里显示绿色只代表"脚本没报错"，不代表积分到账。脚�
 
 ## 登录态过期预警
 
-Coze（火山引擎）的登录态寿命是按**登录时刻**算的，实测三次都是 6 天左右就在服务端被注销——Cookie 自己写着 30/60 天到期、每天都去访问，都不能延长它，届时脚本会掉到 `signin.volcengine.com` 并报 `Login appears expired`。为了让这件事提前暴露而不是连续好几天白掉积分，脚本每次运行都会读 Secret 里的 Cookie，按「登录时间 + 实测寿命」和「Cookie 名义到期日」里更早的那个来预警：
+旧 coze.cn + 火山引擎 SSO 的登录态实测三次都是约 6 天就在服务端被注销（Cookie 名义到期 30/60 天不作准）；2026-12-02 账号统一为「豆包飞书账号」后这条规律不再适用，现在默认按 Cookie 名义到期日预警（`.trae.cn` 的 `sessionid` 等 Cookie 签发 60 天）。如果以后发现新登录态也提前失效，可以用 env `COZE_SESSION_LIFETIME_DAYS` 把实测寿命（天）加回来。脚本每次运行都会输出一行登录态信息，例如：
 
 ```
-Cookie：共 25 条，登录于 2026-12-23，已用 4 天；火山引擎实测登录态约 6 天就作废（Cookie 名义到期日 2027-01-22 不作准），还剩约 2 天
+Cookie：共 108 条，最早过期的登录条目 uid_tt 在 2027-01-28（还剩约 30 天）
 ```
 
-登录时间来自 Secret 里的 `_importedAt` 字段（更新 Cookie 时写入，自动写回时会原样保留）；没有这个字段的旧 Secret 会退回按名义到期日提示。寿命天数可以用 env `COZE_SESSION_LIFETIME_DAYS` 覆盖，默认 6 天。
+登录时间取自登录态里的 `_importedAt`（本机模式下由 `sessionid` 的到期时间减 60 天推出，每次运行自动带过去）；还剩 2 天及以内时，推送标题会加上 `【登录态只剩 N 天】`；登录失效时推送里会给出重新登录的操作步骤。
 
-还剩 2 天及以内时，推送标题会加上 `【登录态只剩 N 天】`；已经过期或本来就是会话级 Cookie 时，失败推送里会直接给出重新登录并更新 `COZE_COOKIES_JSON` 的操作步骤。
+## 本机模式（当前主用法）
 
-## 可选：在自己电脑上跑（本机模式）
+GitHub Actions 有两个绕不开的毛病：定时调度会延迟几小时，以及 Cookie 要从浏览器导出再贴进 Secret；账号迁移到 TRAE 轻量版后旧工作流也失效了，所以现在直接在本机跑：登录态保存在持久化 Chrome 档案 `%LOCALAPPDATA%\coze-daily-profile` 里，每天 04:20 由 Windows 计划任务无头跑一次，到期只要在同一个档案里重新登录一次。
 
-GitHub Actions 有两个绕不开的毛病：定时调度会延迟几小时，以及 Cookie 要从浏览器导出再贴进 Secret。脚本支持本机模式来省掉这两件事——登录态保存在一个持久化浏览器档案里，每天定时无头跑一次，到期只要在那个档案里重新登录一次即可。
+前置：Node.js（本机装在 `%LOCALAPPDATA%\Programs\node`），仓库根目录执行过 `npm install`；脚本用 `PLAYWRIGHT_CHANNEL=chrome` 驱动本机已安装的 Chrome，不需要 `npx playwright install chromium`。
 
-先装好 Node.js（或用便携版解压到 `local/node/`），在仓库根目录执行 `npm install` 和 `npx playwright install chromium`，然后：
+1. 复制 `local/secrets.example.cmd` 为 `local/secrets.cmd`，填入 `PUSHPLUS_TOKEN`（可选 `BARK_PUSH_URL` / `PUSHPLUS_TOPIC`；该文件已被 .gitignore 排除）。
+2. 首次或登录态失效时，双击 `local/run-login-once.bat`（或直接双击 `local/open-login-window.bat` 用普通 Chrome 登录）：在打开的页面点「立即登录」→「飞书登录」（豆包账号登录）；`run-login-once.bat` 会等登录完成后自己继续读积分，普通窗口登录完关掉即可。
+3. 注册计划任务（只需一次）：`powershell -ExecutionPolicy Bypass -File local\register-task.ps1`，注册名为 `CozeDailyCredit` 的任务，每天 04:20 触发、允许唤醒、限时 20 分钟；日志追加在 `local\run.log`，失败时在 `artifacts/` 留 `failure.png` 和 `failure.html`。
+4. 立即验证：`Start-ScheduledTask -TaskName CozeDailyCredit`，然后看 `local\run.log`（正常会有 `Usage tab attempt 1: clicked`、`Credit page rows: 10, today=.../.., grant=60`、`"outcome": "granted"`），或看 `(Get-ScheduledTaskInfo -TaskName CozeDailyCredit).LastTaskResult`（0 表示成功）。
 
-1. 复制 `local/secrets.example.cmd` 为 `local/secrets.cmd`，填入 `PUSHPLUS_TOKEN`（这个文件已被 .gitignore 排除）。
-2. 双击 `local/run-login-once.bat`，在弹出的浏览器里登录 `https://www.coze.cn`，登录成功（页面能看到自己的会话）后关掉窗口。
-3. 运行一次 `powershell -ExecutionPolicy Bypass -File local\register-task.ps1`，它会注册一个每天 04:20 触发、允许从睡眠唤醒的计划任务 `CozeDailyCredit`；日志追加在 `local/run.log`。
-4. 想验证就 `Start-ScheduledTask -TaskName CozeDailyCredit`，然后看 `local/run.log` 里的 `Claim report`。
-
-本机模式下 `COZE_COOKIES_JSON` 不再需要，但仓库里的 workflow 仍会按计划跑并因为读不到有效 Cookie 而报错推送。要么把 Secret 更新一次让它继续用 GitHub，要么在仓库的 `Actions` 页面把这条 workflow `Disable workflow`，避免重复推送。
+注意：同一个 profile 同一时间只能被一个 Chrome 使用，连续两次运行之间留十几秒，否则可能页面空白、读到 0 行。`local/*.bat`、`local/*.cmd` 要保持纯 ASCII + CRLF，中文注释在 cmd 下会因 GBK 解码错位被当成命令执行。`COZE_COOKIES_JSON` 在本机模式下不再需要。
 
 ## 可选高级配置
 
@@ -120,6 +118,8 @@ GitHub Actions 有两个绕不开的毛病：定时调度会延迟几小时，�
 添加 GitHub Variables（GitHub 普通变量）的位置同样在 `Settings`（设置）-> `Secrets and variables`（密钥和变量）-> `Actions`（自动化），切换到 `Variables`（普通变量）标签页。GitHub 官方说明见 [Store information in variables](https://docs.github.com/actions/learn-github-actions/variables)（在变量中保存信息）。
 
 ## 定时运行
+
+> GitHub Actions 定时运行已停用（当前由本机计划任务执行，见「本机模式」）。以下内容仅保留给仍想用 GitHub 的人参考。
 
 默认配置在 `.github/workflows/coze-daily.yml`：
 

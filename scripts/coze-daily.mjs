@@ -11,54 +11,32 @@ const UPDATED_STORAGE_STATE_PATH = path.join(ARTIFACT_DIR, "storage_state.update
 const SCREENSHOT_PATH = path.join(ARTIFACT_DIR, "failure.png");
 const NOTIFICATION_SENT_PATH = path.join(ARTIFACT_DIR, "notification.sent");
 
-const DEFAULT_TARGET_URL = "https://www.coze.cn/home";
+// 扣子升级成 TRAE 轻量版后 (2026-12-11)：www.coze.cn 只剩「去新网站」的提示页，
+// lite.trae.cn/home 在已登录状态下会跳到 code-lite.trae.cn/home，未登录时仍会跳去
+// 已经不能用的火山引擎 SSO —— 所以手动登录窗口走 lite.trae.cn/sign 的登录弹窗。
+const DEFAULT_TARGET_URL = "https://lite.trae.cn/home";
 const targetUrl = process.env.COZE_TARGET_URL || DEFAULT_TARGET_URL;
+// 积分管理页的「获取明细」：免费版每天 60 新积分（1 新积分 = 25 原积分，即 1500 原积分）
+// 在登录时自动到账，没有领取按钮可点。
+const CREDIT_PAGE_URL = process.env.COZE_CREDIT_URL || "https://code-lite.trae.cn/subscription/usage";
+const USAGE_TAB = "获取明细";
+const DAILY_GRANT_METHOD = "每日登录";
+// 新的豆包飞书账号登录也在 accounts.doubao.com；lite.trae.cn/sign 会带 ?login=true。
+const LOGIN_URL_PATTERN =
+  /\/sign(\/|\?|$)|[?&]login=true|\/login|passport|sso|signin|accounts\.doubao\.com|volccloudidentity|volcengine\.com\/auth|oauth_error/i;
+const LOGIN_PROMPT_PATTERN = /豆包账号登录|立即登录|抖音登录|飞书登录|火山登录/;
+// .trae.cn 的 sessionid cookie 是登录时按固定 60 天有效期签发的，到期时间减 60 天就是登录时刻。
+const SESSION_COOKIE_TTL_DAYS = 60;
+
 const runUrl = process.env.GITHUB_SERVER_URL && process.env.GITHUB_REPOSITORY && process.env.GITHUB_RUN_ID
   ? `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`
   : "";
-
-const DEFAULT_CLICK_TEXTS = [
-  "领取",
-  "签到",
-  "免费积分",
-  "每日",
-  "去领取",
-  "立即领取",
-  "Get",
-  "Claim"
-];
-
-const CONFIRM_TEXTS = ["立即领取", "确认领取", "确认", "Claim", "Get"];
-const CLAIMED_MARKERS = [
-  "已签到",
-  "今日已签到",
-  "已领取",
-  "今日已领",
-  "明日再来",
-  "明天再来",
-  "明日可领"
-];
-
-// Elements worth looking at when the claim entry is not on the landing page.
-const CANDIDATE_PATTERN = "积分|签到|领取|任务|权益|额度|credit|point|check.?in";
-const STRONG_TEXT_PATTERN = "领取|签到|Claim|Get";
-const FOLLOWUP_TEXT_PATTERN = "领取|签到";
-const CREDIT_LINE_PATTERN = "积分|签到|领取|额度|权益";
-// Never click these: they open payment / upsell flows.
-const AVOID_TEXT_PATTERN = "增购|购买|充值|续费|支付|付款|开票|订单|开通|升级|订阅|剩余|积分管理|积分单位";
-const EXPAND_TEXTS = ["查看全部任务", "全部任务", "更多任务", "任务中心"];
-// A click that opens one of these stops the confirm stage outright.
-const PAYMENT_PATTERN = /支付|扣款|付款|购买|订单|开通|发票|\d+\s*元|¥/;
-// https://www.coze.cn/ lands on an account-specific /session/<id> page that carries the
-// "积分剩余 100%" entry, which opens the credit management page.
-const CREDIT_PAGE_URL = "https://www.coze.cn/subscription/manage";
-const EXTRA_PROBE_URLS = ["https://www.coze.cn/", "https://www.coze.cn/overview"];
 
 async function main() {
   await fs.mkdir(ARTIFACT_DIR, { recursive: true });
   await materializeStorageState();
 
-  const cookieInfo = cookieExpiryInfo();
+  const cookieInfo = cookieExpiryInfo(await resolveCookieEnv());
   console.log(`Cookie expiry check: ${JSON.stringify(cookieInfo)}`);
   console.log(cookieExpiryLine(cookieInfo));
 
@@ -95,49 +73,31 @@ async function main() {
     page.setDefaultTimeout(Number(process.env.PLAYWRIGHT_TIMEOUT_MS || 30000));
 
     await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 60000 });
-    await settle(page);
+    await page.waitForTimeout(Number(process.env.POST_LOAD_WAIT_MS || 4000));
+    await waitForManualLogin(page);
     await assertLoggedIn(page);
 
-    const report = await claimDaily(page);
-    await settle(page);
-    await assertLoggedIn(page);
-    await classifyClaimState(page, report);
-
-    if (report.outcome === "unknown") {
-      await probeAlternateEntries(page, report);
-      await settle(page);
-      await classifyClaimState(page, report);
+    let report = await readCreditUsage(page);
+    if (report.outcome !== "granted") {
+      // 刚登录完发放可能还在路上，刷新一次再读。
+      console.log("No daily grant for today yet; reloading the credit page once...");
+      await page.reload({ waitUntil: "domcontentloaded", timeout: 60000 }).catch(() => {});
+      report = await readCreditUsage(page, { navigate: false });
     }
-
-    await openCreditPage(page, report);
 
     await context.storageState({ path: UPDATED_STORAGE_STATE_PATH });
     await carryLoginStamp(UPDATED_STORAGE_STATE_PATH);
 
-    const creditPageReadable = Boolean(report.creditPage?.finalUrl) &&
-      !/login|passport|sso|signin/i.test(report.creditPage.finalUrl);
-    if (report.outcome === "unknown" && (report.balance || creditPageReadable)) {
-      report.outcome = "no-entry";
-    }
+    console.log("Credit report:", JSON.stringify(report, null, 2));
 
-    console.log("Claim report:", JSON.stringify(report, null, 2));
-    console.log(`Coze daily visit completed: ${targetUrl}`);
-    console.log(`Updated storage state written to ${UPDATED_STORAGE_STATE_PATH}`);
-
-    if (report.outcome === "unknown" && process.env.COZE_CLAIM_STRICT !== "0") {
-      const preview = (report.candidates || [])
-        .slice(0, 5)
-        .map((item) => item.text)
-        .filter(Boolean)
-        .join("、") || "无";
-      const unknownError = new Error(
-        `签到结果未知：落地页 ${report.url || targetUrl}（标题：${report.pageTitle || "无"}）` +
-        `既没有可点击的领取入口，也没有“已领取/已签到”标记，而且积分管理页也读不到余额（可能已掉登录）。` +
-        `疑似入口元素：${preview}。页面积分相关文本：${(report.creditLines || []).slice(0, 4).join(" / ") || "无"}。` +
-        `完整清单见运行日志的 Claim report，页面截图在 coze-failure artifact 里。`
+    if (report.outcome !== "granted") {
+      const last = report.lastDailyGrant ? report.lastDailyGrant.grantedAt : "无";
+      const grantError = new Error(
+        `登录态有效，但今天没有查到“每日登录”积分发放记录（当前余额 ${report.balance || "未读到"}，` +
+          `最近一条每日登录 ${last}）。完整清单见运行日志的 Credit report，页面截图在 failure.png。`
       );
-      await captureFailure(context, unknownError);
-      throw unknownError;
+      await captureFailure(context, grantError);
+      throw grantError;
     }
 
     if (process.env.COZE_NOTIFY_SUCCESS !== "0") {
@@ -198,7 +158,7 @@ async function materializeStorageState() {
     .map(normalizeCookie)
     .filter((cookie) => cookie.name && cookie.value && isCozeCookieDomain(cookie.domain));
   if (normalizedCookies.length === 0) {
-    throw new Error("COZE_COOKIES_JSON did not contain usable Coze cookies.");
+    throw new Error("COZE_COOKIES_JSON did not contain usable Coze/TRAE cookies.");
   }
 
   const storageState = {
@@ -209,19 +169,49 @@ async function materializeStorageState() {
 }
 
 // Playwright writes only cookies/origins into the refreshed storage state, so the login timestamp
-// that drives the expiry countdown has to be copied over by hand. When the current secret carries
-// no stamp the field stays absent instead of restarting the clock on every successful run.
+// that drives the expiry countdown has to be re-derived from the session cookie after each run.
 async function carryLoginStamp(statePath) {
-  const secret = parseSecretJson(process.env.COZE_STORAGE_STATE_JSON || process.env.COZE_COOKIES_JSON);
-  const importedAt = secret && typeof secret === "object" ? secret._importedAt : "";
-  if (!importedAt) return;
   try {
     const state = JSON.parse(await fs.readFile(statePath, "utf8"));
+    const secret = parseSecretJson(process.env.COZE_STORAGE_STATE_JSON || process.env.COZE_COOKIES_JSON);
+    const importedAt = sessionLoginStamp(state) || (secret && typeof secret === "object" ? secret._importedAt : "");
+    if (!importedAt) return;
     state._importedAt = importedAt;
     await fs.writeFile(statePath, JSON.stringify(state, null, 2), "utf8");
   } catch {
-    // The stamp is telemetry only; never fail a successful claim over it.
+    // The stamp is telemetry only; never fail a successful run over it.
   }
+}
+
+// In profile mode there is no cookie secret to read, so the expiry warning falls back to the
+// storage state written by the previous run; the login time comes from the sessionid cookie.
+async function resolveCookieEnv() {
+  const profileDir = process.env.COZE_PROFILE_DIR?.trim();
+  if (!profileDir || process.env.COZE_COOKIES_JSON?.trim() || process.env.COZE_STORAGE_STATE_JSON?.trim()) {
+    return process.env;
+  }
+  let state;
+  try {
+    state = JSON.parse(await fs.readFile(UPDATED_STORAGE_STATE_PATH, "utf8"));
+  } catch {
+    return process.env;
+  }
+  if (!state._importedAt) state._importedAt = sessionLoginStamp(state);
+  return { ...process.env, COZE_STORAGE_STATE_JSON: JSON.stringify(state) };
+}
+
+function sessionLoginStamp(state) {
+  const cookies = Array.isArray(state?.cookies) ? state.cookies : [];
+  const sid = cookies.find(
+    (cookie) =>
+      cookie &&
+      cookie.name === "sessionid" &&
+      /(^|\.)trae\.cn$/i.test(String(cookie.domain || "")) &&
+      Number(cookie.expires ?? cookie.expirationDate) > 0
+  );
+  if (!sid) return "";
+  const expiry = Number(sid.expires ?? sid.expirationDate);
+  return new Date((expiry - SESSION_COOKIE_TTL_DAYS * 86400) * 1000).toISOString();
 }
 
 function parseSecretJson(raw) {
@@ -244,7 +234,7 @@ function normalizeCookie(cookie) {
   const normalized = {
     name: String(cookie.name || ""),
     value: String(cookie.value || ""),
-    domain: cookie.domain || ".coze.cn",
+    domain: cookie.domain || ".trae.cn",
     path: cookie.path || "/",
     httpOnly: Boolean(cookie.httpOnly),
     secure: cookie.secure !== false,
@@ -262,7 +252,7 @@ function normalizeCookie(cookie) {
 }
 
 function isCozeCookieDomain(domain) {
-  return /coze\.cn|volcengine\.com|volccloudidentity\.com/i.test(String(domain || ""));
+  return /trae\.cn|coze\.cn|volcengine\.com|volccloudidentity\.com|doubao\.com/i.test(String(domain || ""));
 }
 
 function normalizeSameSite(value) {
@@ -278,11 +268,32 @@ function normalizeSameSite(value) {
   return "Lax";
 }
 
+// The runner cannot complete an SMS or QR login by itself, so in local login mode the visible
+// window stays open until the human finishes signing in.
+async function waitForManualLogin(page) {
+  const seconds = Number(process.env.COZE_LOGIN_WAIT_SECONDS || 0);
+  if (!seconds) return;
+  console.log(`Waiting up to ${seconds}s for the manual login to finish...`);
+  const deadline = Date.now() + seconds * 1000;
+  while (Date.now() < deadline) {
+    if (!isLoginUrl(page.url())) {
+      console.log(`Login detected: ${page.url()}`);
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 3000));
+  }
+  console.log("Manual login wait timed out.");
+}
+
+function isLoginUrl(url) {
+  return LOGIN_URL_PATTERN.test(String(url || ""));
+}
+
 async function assertLoggedIn(page) {
   const url = page.url();
-  if (/login|passport|sso|signin/i.test(url)) {
-    // The full Volcengine SSO URL is huge and swallows the pushplus message, so only
-    // origin + path is quoted.
+  if (isLoginUrl(url)) {
+    // Login URLs (the doubao one carries a huge authorize query) swallow the pushplus message,
+    // so only origin + path is quoted.
     let shownUrl = url;
     try {
       const parsed = new URL(url);
@@ -293,402 +304,200 @@ async function assertLoggedIn(page) {
     throw new Error(`Login appears expired; current URL is ${shownUrl}`);
   }
 
-  const loginControls = await page
-    .getByText(/登录|注册|Sign in|Log in/i)
-    .count()
-    .catch(() => 0);
-
-  const bodyText = (await page.locator("body").innerText({ timeout: 5000 }).catch(() => "")).slice(0, 2000);
-  const hasLoggedOutHint = /请登录|未登录|登录后|Sign in|Log in/i.test(bodyText);
-  if (loginControls > 0 && hasLoggedOutHint) {
-    throw new Error("Login appears expired; login text was detected on the page.");
+  const bodyText = (await page.locator("body").innerText({ timeout: 5000 }).catch(() => "")).slice(0, 3000);
+  if (LOGIN_PROMPT_PATTERN.test(bodyText)) {
+    throw new Error("Login appears expired; the TRAE 轻量版 login prompt is showing.");
+  }
+  if (!/code-lite\.trae\.cn|trae\.cn/i.test(url)) {
+    throw new Error(`Login appears expired; landed on an unexpected page: ${url.slice(0, 120)}`);
   }
 }
 
-async function claimDaily(page) {
+// 积分管理 → 获取明细：读余额、确认今天的“每日登录”发放记录是否已经在表里。
+async function readCreditUsage(page, { navigate = true } = {}) {
   const report = {
     outcome: "unknown",
-    clicked: [],
-    clickDetails: [],
-    claimedMarkers: [],
-    candidates: [],
-    probed: [],
-    creditLines: [],
-    creditPage: null,
-    balance: null,
-    pageTitle: "",
     url: "",
+    pageTitle: "",
+    balance: null,
+    quotaTotal: null,
+    expiringSoon: "",
+    grant: null,
+    lastDailyGrant: null,
+    recentGrants: [],
     beijingTime: new Date().toLocaleString("zh-CN", {
       timeZone: "Asia/Shanghai",
       hour12: false
     })
   };
 
-  await classifyClaimState(page, report);
-  if (report.claimedMarkers.length) {
-    report.outcome = "already-claimed";
-    console.log("Already-claimed markers found; skip clicking.");
-    report.creditLines = await extractCreditLines(page);
-    return report;
+  if (navigate) {
+    console.log(`Opening credit page: ${CREDIT_PAGE_URL}`);
+    await page.goto(CREDIT_PAGE_URL, { waitUntil: "domcontentloaded", timeout: 60000 }).catch(() => {});
+  }
+  await assertLoggedIn(page);
+
+  // 等余额数字出现再动手：只有标题文字时页面往往还没 hydrate 完，tab 点了不会响应。
+  if (!(await waitForText(page, /当前总可用积分\s*[\d.,]+\s*\/\s*[\d.,]+/, 30000))) {
+    await assertLoggedIn(page);
+    throw new Error(`积分管理页没有渲染出来（URL: ${page.url()}）`);
   }
 
-  report.candidates = await harvestClaimCandidates(page);
-  await clickClaimControls(page, report);
-  report.creditLines = await extractCreditLines(page);
-  return report;
-}
+  const rows = await selectUsageTab(page);
 
-async function clickClaimControls(page, report, texts) {
-  const configuredTexts = (process.env.COZE_CLICK_TEXTS || "")
-    .split(",")
-    .map((item) => item.trim())
-    .filter(Boolean);
-  const clickTexts = texts || (configuredTexts.length ? configuredTexts : DEFAULT_CLICK_TEXTS);
-  const avoid = new RegExp(AVOID_TEXT_PATTERN, "i");
-
-  for (const text of clickTexts) {
-    const locator = page.getByText(text, { exact: false }).first();
-    const visible = await locator.isVisible().catch(() => false);
-    if (!visible) continue;
-
-    const elementText = await locator.innerText().catch(() => "");
-    if (avoid.test(elementText)) {
-      console.log(`Skipped "${text}": "${elementText.replace(/\s+/g, " ").slice(0, 60)}" looks like a payment entry.`);
-      continue;
-    }
-
-    const html = await describeElement(locator);
-    await locator.click({ timeout: 5000 }).catch(() => {});
-    recordClick(report, text, html, page.url());
-    console.log(`Clicked possible claim control: ${text}`);
-    await page.waitForTimeout(2000);
-    report.creditLines = await extractCreditLines(page);
-
-    const dialogText = await getDialogText(page);
-    if (PAYMENT_PATTERN.test(dialogText)) {
-      console.log(`A payment-looking dialog is open ("${dialogText.slice(0, 80)}"); refusing to confirm anything.`);
-      report.paymentGuard = dialogText.slice(0, 200);
-      break;
-    }
-
-    for (const confirmText of CONFIRM_TEXTS) {
-      const confirm = page.getByText(confirmText, { exact: false }).first();
-      const confirmVisible = await confirm.isVisible().catch(() => false);
-      if (!confirmVisible) continue;
-      const confirmHtml = await describeElement(confirm);
-      await confirm.click({ timeout: 5000 }).catch(() => {});
-      recordClick(report, confirmText, confirmHtml, page.url());
-      console.log(`Clicked follow-up control: ${confirmText}`);
-      await page.waitForTimeout(2000);
-      report.creditLines = await extractCreditLines(page);
-      break;
-    }
-    break;
-  }
-
-  if (!report.clicked.length) {
-    console.log("No claim-like control found on this page.");
-  }
-  return report;
-}
-
-function recordClick(report, text, html, url) {
-  report.clicked.push(text);
-  report.clickDetails = report.clickDetails || [];
-  report.clickDetails.push({ text, url, html });
-  if (html) {
-    console.log(`  clicked element: ${html.slice(0, 160)}`);
-  }
-}
-
-async function describeElement(locator) {
-  return locator
-    .evaluate((el) => el.outerHTML.replace(/\s+/g, " ").trim().slice(0, 200))
-    .catch(() => "");
-}
-
-async function getDialogText(page) {
-  return page
-    .evaluate(() => {
-      const scopes = document.querySelectorAll(
-        '[role="dialog"], [class*="modal"], [class*="Modal"], [class*="popup"], [class*="Popup"], [class*="drawer"]'
-      );
-      let text = "";
-      for (const el of scopes) {
-        const rect = el.getBoundingClientRect();
-        if (rect.width > 0 && rect.height > 0) {
-          text += " " + (el.innerText || "");
-        }
-      }
-      return text.replace(/\s+/g, " ").trim().slice(0, 3000);
-    })
-    .catch(() => "");
-}
-
-async function extractCreditLines(page) {
   const bodyText = (await page.locator("body").innerText({ timeout: 8000 }).catch(() => "")).slice(0, 40000);
-  const pattern = new RegExp(CREDIT_LINE_PATTERN, "i");
-  const lines = bodyText
-    .split(/\n+/)
-    .map((line) => line.replace(/\s+/g, " ").trim())
-    .filter((line) => line && line.length <= 90 && pattern.test(line));
-  const unique = [...new Set(lines)].slice(0, 12);
-  if (unique.length) {
-    console.log(`Credit-related text on ${page.url()}:`);
-    for (const line of unique) {
-      console.log(`  - ${line}`);
-    }
-  } else {
-    console.log(`No credit-related text found on ${page.url()}.`);
+  const balanceMatch = bodyText.match(/当前总可用积分\s*([\d.,]+)\s*\/\s*([\d.,]+)/);
+  if (balanceMatch) {
+    report.balance = balanceMatch[1].replace(/,/g, "");
+    report.quotaTotal = balanceMatch[2].replace(/,/g, "");
   }
-  return unique;
-}
+  const expiringMatch = bodyText.match(/[\d.,]+\s*积分将于\s*[\d/]+\s*过期/);
+  if (expiringMatch) report.expiringSoon = expiringMatch[0].replace(/\s+/g, " ");
 
-async function harvestClaimCandidates(page) {
-  const found = await page
-    .evaluate((pattern) => {
-      const re = new RegExp(pattern, "i");
-      const seen = new Set();
-      const items = [];
-      for (const el of document.querySelectorAll('a, button, [role="button"]')) {
-        const text = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim().slice(0, 40);
-        const rawHref = el.getAttribute("href") || "";
-        if (!text && !rawHref) continue;
-        if (!re.test(text) && !re.test(rawHref)) continue;
-        const rect = el.getBoundingClientRect();
-        const key = `${text}|${rawHref}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        items.push({
-          text,
-          href: rawHref.slice(0, 140),
-          visible: rect.width > 0 && rect.height > 0
-        });
-        if (items.length >= 25) break;
-      }
-      return items;
-    }, CANDIDATE_PATTERN)
-    .catch(() => []);
+  const header = rows[0] || [];
+  const col = (name) => header.findIndex((cell) => cell.includes(name));
+  const iMethod = col("获取方式");
+  const iStatus = col("状态");
+  const iAt = col("到账时间");
+  const iExp = col("过期时间");
+  const iTotal = col("总量");
+  const iLeft = col("剩余");
+  const iType = col("积分类型");
+  const iClient = col("获取端");
 
-  if (found.length) {
-    console.log(`Claim-like elements on ${page.url()}:`);
-    for (const item of found) {
-      console.log(`  - [${item.visible ? "v" : "h"}] "${item.text}" -> ${item.href || "(no href)"}`);
-    }
-  } else {
-    console.log(`No claim-like elements found on ${page.url()}.`);
-  }
-  return found;
-}
+  const records = rows
+    .slice(1)
+    .filter((cells) => cells.length > Math.max(iMethod, iAt))
+    .map((cells) => ({
+      method: cells[iMethod] || "",
+      status: cells[iStatus] || "",
+      grantedAt: cells[iAt] || "",
+      expiresAt: cells[iExp] || "",
+      total: cells[iTotal] || "",
+      remaining: cells[iLeft] || "",
+      type: cells[iType] || "",
+      client: cells[iClient] || ""
+    }));
 
-async function probeAlternateEntries(page, report) {
-  const followUp = new RegExp(FOLLOWUP_TEXT_PATTERN);
-  const avoid = new RegExp(AVOID_TEXT_PATTERN, "i");
-  const urls = EXTRA_PROBE_URLS.filter((url) => url && url !== page.url());
-
-  for (const url of urls) {
-    if (report.clicked.length || report.claimedMarkers.length) break;
-
-    console.log(`Probing entry page: ${url}`);
-    await page.goto(url, { waitUntil: "domcontentloaded", timeout: 60000 }).catch(() => {});
-    await settle(page);
-
-    if (/login|passport|sso|signin/i.test(page.url())) {
-      report.probed.push({ url, finalUrl: page.url(), note: "redirected to login" });
-      console.log(`Probe bounced to login: ${page.url()}`);
-      continue;
-    }
-
-    const candidates = await harvestClaimCandidates(page);
-    const entry = pickClaimTarget(candidates, [STRONG_TEXT_PATTERN]);
-    report.probed.push({
-      url,
-      finalUrl: page.url(),
-      entry: entry ? entry.text : "",
-      candidates: candidates.slice(0, 12)
-    });
-
-    if (!entry) {
-      report.creditLines = await extractCreditLines(page);
-      continue;
-    }
-
-    console.log(`Claim-like element found on ${page.url()}: "${entry.text}"`);
-    await clickClaimControls(page, report, [entry.text]);
-
-    if (report.clicked.length) {
-      await settle(page);
-      const inside = await harvestClaimCandidates(page);
-      const target = inside.find(
-        (item) => item.visible && item.text !== entry.text && followUp.test(item.text) && !avoid.test(item.text)
-      );
-      if (target && !report.clicked.includes(target.text)) {
-        console.log(`Second-stage control after opening "${entry.text}": "${target.text}"`);
-        await clickClaimControls(page, report, [target.text]);
-        report.creditLines = await extractCreditLines(page);
-      }
-      report.probed.push({ url, finalUrl: page.url(), stage: "after entry click", candidates: inside.slice(0, 12) });
-    }
-
-    if (report.clicked.length) break;
-  }
-
-  return report;
-}
-
-// Try the patterns in order so a real claim button always wins over a task description.
-function pickClaimTarget(candidates, patterns) {
-  const avoid = new RegExp(AVOID_TEXT_PATTERN, "i");
-  for (const pattern of patterns) {
-    const re = new RegExp(pattern, "i");
-    const hit = candidates.find((item) => item.visible && re.test(item.text) && !avoid.test(item.text));
-    if (hit) return hit;
-  }
-  return null;
-}
-
-// The credit management page holds the balance and the task list, so it doubles as the
-// verification step: reading it proves the session still works even when nothing is claimable.
-async function openCreditPage(page, report) {
-  const credit = { url: CREDIT_PAGE_URL, finalUrl: "", expanded: "", candidates: [], creditLines: [], clicked: [] };
-  report.creditPage = credit;
-
-  console.log(`Opening credit page: ${CREDIT_PAGE_URL}`);
-  await page.goto(CREDIT_PAGE_URL, { waitUntil: "domcontentloaded", timeout: 60000 }).catch(() => {});
-  await settle(page);
-  credit.finalUrl = page.url();
-
-  if (/login|passport|sso|signin/i.test(credit.finalUrl)) {
-    console.log(`Credit page bounced to login: ${credit.finalUrl}`);
-    return report;
-  }
-
-  for (const text of EXPAND_TEXTS) {
-    const locator = page.getByText(text, { exact: false }).first();
-    if (!(await locator.isVisible().catch(() => false))) continue;
-    await locator.click({ timeout: 5000 }).catch(() => {});
-    credit.expanded = text;
-    console.log(`Expanded the task list via: ${text}`);
-    await page.waitForTimeout(2500);
-    break;
-  }
-
-  credit.candidates = await harvestClaimCandidates(page);
-  credit.creditLines = await extractCreditLines(page);
-  await classifyClaimState(page, report);
-
-  // The credit page also lists monthly streak tasks whose text contains "积分"; those are
-  // awarded automatically, so only a real claim button is worth clicking here.
-  const target = pickClaimTarget(credit.candidates, [STRONG_TEXT_PATTERN]);
-  if (target) {
-    const before = report.clicked.length;
-    console.log(`Claim-like control on the credit page: "${target.text}"`);
-    await clickClaimControls(page, report, [target.text]);
-    if (report.clicked.length > before) {
-      credit.clicked = report.clicked.slice(before);
-    }
-    credit.creditLines = await extractCreditLines(page);
-    await classifyClaimState(page, report);
-  } else {
-    console.log("No claim-like control on the credit page.");
-  }
-
-  return report;
-}
-
-async function classifyClaimState(page, report) {
-  const bodyText = (await page.locator("body").innerText({ timeout: 8000 }).catch(() => "")).slice(0, 20000);
-
-  report.claimedMarkers = CLAIMED_MARKERS.filter((marker) => bodyText.includes(marker));
-
-  if (report.clicked.length) {
-    report.outcome = "clicked";
-  } else if (report.claimedMarkers.length) {
-    report.outcome = "already-claimed";
-  } else {
-    report.outcome = "unknown";
-  }
-
-  const balance = extractBalance(bodyText);
-  if (balance) {
-    report.balance = balance;
-  }
-  report.pageTitle = await page.title().catch(() => "");
+  const todaySlash = beijingDate().replace(/-/g, "/");
+  const daily = records.filter((item) => item.method.includes(DAILY_GRANT_METHOD));
+  report.lastDailyGrant = daily[0] || null;
+  report.grant = daily.find((item) => item.grantedAt.startsWith(todaySlash)) || null;
+  report.recentGrants = records.slice(0, 5);
+  report.outcome = report.grant ? "granted" : "no-grant";
   report.url = page.url();
-  report.beijingTime = new Date().toLocaleString("zh-CN", {
-    timeZone: "Asia/Shanghai",
-    hour12: false
-  });
+  report.pageTitle = await page.title().catch(() => "");
+
+  console.log(`Credit page rows: ${records.length}, today=${todaySlash}, grant=${report.grant ? report.grant.total : "none"}`);
   return report;
 }
 
-function extractBalance(bodyText) {
-  const patterns = [
-    /剩余积分[\s:：]*([\d,]+(?:\.\d+)?)/,
-    /([\d,]+(?:\.\d+)?)\s*积分即将过期/,
-    /积分(?!剩余)[^\d%]{0,12}([\d,]+(?:\.\d+)?)(?!%)/,
-    /([\d,]+(?:\.\d+)?)\s*积分/
-  ];
-  for (const pattern of patterns) {
-    const match = bodyText.match(pattern);
-    if (match) {
-      return match[1].replace(/,/g, "");
+// Radix 的 tab 用 Playwright 的 locator.click 会卡在 scrollIntoView（实测 10s 超时），
+// 直接对 tab 派发一串鼠标事件更稳，然后用表头是否变成“获取方式”来确认切换成功。
+async function selectUsageTab(page) {
+  const readTable = () =>
+    page
+      .evaluate(() => {
+        const table = document.querySelector("table");
+        if (!table) return [];
+        return [...table.querySelectorAll("tr")].map((tr) =>
+          [...tr.children].map((cell) => (cell.innerText || "").replace(/\s+/g, " ").trim())
+        );
+      })
+      .catch(() => []);
+  const isGrantTable = (rows) => (rows[0] || []).some((cell) => cell.includes("获取方式"));
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    let rows = await readTable();
+    if (isGrantTable(rows)) return rows;
+
+    const state = await page
+      .evaluate((label) => {
+        const tab = [...document.querySelectorAll('[role="tab"]')].find(
+          (el) => (el.innerText || "").trim() === label
+        );
+        if (!tab) return "missing";
+        if (tab.getAttribute("aria-selected") === "true") return "selected";
+        for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]) {
+          tab.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true }));
+        }
+        return "clicked";
+      }, USAGE_TAB)
+      .catch(() => "error");
+    console.log(`Usage tab attempt ${attempt + 1}: ${state}`);
+    if (state === "missing") break;
+
+    const deadline = Date.now() + 12000;
+    while (Date.now() < deadline) {
+      await page.waitForTimeout(500);
+      rows = await readTable();
+      if (isGrantTable(rows)) return rows;
     }
   }
-  return null;
+  const diag = await page
+    .evaluate(() => ({
+      url: location.href,
+      ready: document.readyState,
+      tables: document.querySelectorAll("table").length,
+      tabs: [...document.querySelectorAll('[role="tab"]')].map(
+        (el) => `${(el.innerText || "").trim()}:${el.getAttribute("aria-selected")}`
+      ),
+      textLength: (document.body?.innerText || "").length
+    }))
+    .catch(() => null);
+  console.log(`Tab "${USAGE_TAB}" did not switch; reading the table as-is.`, JSON.stringify(diag));
+  return readTable();
+}
+
+async function waitForText(page, pattern, timeout) {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    const text = await page
+      .evaluate(() => (document.body?.innerText || "").slice(0, 4000))
+      .catch(() => "");
+    if (pattern.test(text)) return true;
+    await page.waitForTimeout(500);
+  }
+  return false;
+}
+
+function beijingDate() {
+  return new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" });
 }
 
 function notificationTitle(report) {
-  const titles = {
-    clicked: "Coze每日积分：已执行领取",
-    "already-claimed": "Coze每日积分：今日已领取过",
-    // Once the daily claim is done the entry legitimately disappears, so lead with the
-    // balance instead of the missing entry — the number is the actual proof of arrival.
-    "no-entry": report.balance
-      ? `Coze每日积分：余额已到账 ${report.balance}`
-      : "Coze每日积分：积分页已登录，余额未读到",
-    unknown: "Coze每日积分：结果未知"
-  };
-  return titles[report.outcome] || `Coze每日积分：${report.outcome}`;
+  if (report.outcome === "granted") {
+    return report.balance ? `Coze每日积分：余额已到账 ${report.balance}` : "Coze每日积分：今日积分已到账";
+  }
+  return "Coze每日积分：今日未见到账";
 }
 
 function buildSuccessMessage(report, cookieInfo = cookieExpiryInfo()) {
-  const outcomeLabels = {
-    clicked: "已尝试点击领取入口",
-    "already-claimed": "页面显示今日已领取",
-    "no-entry": "积分管理页可读，但今天没有可点的领取入口",
-    unknown: "结果未知（未发现领取入口或已领取标记）"
-  };
-  const clicked = (report.clickDetails || []).map((item) => item.text);
-  const tasks = (report.creditPage?.candidates || [])
-    .filter((item) => item.visible && /积分|任务/.test(item.text))
-    .slice(0, 4)
-    .map((item) => item.text);
+  const grant = report.grant;
   return [
-    `结果：${outcomeLabels[report.outcome] || report.outcome}`,
-    clicked.length ? `点击：${clicked.join(" -> ")}` : "",
-    report.claimedMarkers.length ? `已领取标记：${report.claimedMarkers.join("、")}` : "",
-    report.balance ? `积分余额：${report.balance}` : "未识别到积分余额（仅供参考，不代表未领取）",
-    tasks.length ? `积分页任务：${tasks.join(" / ")}` : "",
-    report.creditPage?.finalUrl ? `积分页：${report.creditPage.finalUrl}` : "",
-    report.creditLines?.length ? `页面积分文本：${report.creditLines.slice(0, 3).join(" / ")}` : "",
-    cookieExpiryLine(cookieInfo),
-    cookieInfo.daysLeft !== null && cookieInfo.daysLeft <= 2
-      ? "提醒：登录态快到期了，提前重新登录并更新 COZE_COOKIES_JSON，否则明天开始就会漏领。"
+    grant ? `结果：今日已自动到账 +${grant.total}（${grant.method}，到账 ${grant.grantedAt}，${grant.expiresAt} 过期）` : "",
+    report.balance ? `积分余额：${report.balance}${report.quotaTotal ? ` / ${report.quotaTotal}` : ""}` : "",
+    report.expiringSoon ? `即将过期：${report.expiringSoon}` : "",
+    report.recentGrants?.length
+      ? `最近发放：${report.recentGrants
+          .map((item) => `${item.method} +${item.total}（${item.grantedAt.slice(0, 10)}）`)
+          .join(" / ")}`
       : "",
+    cookieExpiryLine(cookieInfo),
     `时间：${report.beijingTime}`,
+    `积分页：${report.url}`,
     `页面：${report.pageTitle}`
-  ].filter(Boolean).join("\n");
-}
-
-async function settle(page) {
-  await page.waitForLoadState("networkidle", { timeout: 20000 }).catch(() => {});
-  await page.waitForTimeout(Number(process.env.POST_LOAD_WAIT_MS || 5000));
+  ]
+    .filter(Boolean)
+    .join("\n");
 }
 
 async function captureFailure(context, error) {
-  const page = context?.pages()?.[0];
+  const pages = context?.pages?.() || [];
+  // A persistent profile can restore leftover tabs, so pages()[0] is not necessarily the one we drove.
+  const page = pages.find((candidate) => /trae\.cn|doubao\.com/i.test(candidate.url())) || pages[pages.length - 1];
   if (!page) return;
+  console.error(`Failure page: ${page.url()}`);
 
   await page.screenshot({ path: SCREENSHOT_PATH, fullPage: true }).catch(() => {});
   const html = await page.content().catch(() => "");
